@@ -65,9 +65,8 @@ def anahtar_al():
         return None
 
 
-@st.cache_data(show_spinner=False)
 def ozet_yaz(sonuclar):
-    """Hesaplanmış sonuçları Gemini'ye verir, Türkçe özet alır."""
+    """Gemini'den Türkçe özet alır. Uydurma sayı varsa en fazla 3 kez yazdırır."""
     prompt = f"""Aşağıdaki üretim sonuçlarını fabrika müdürüne Türkçe 4-5 cümleyle özetle.
 Kurallar:
 - En dikkat çeken sorunu en başta yaz.
@@ -77,6 +76,18 @@ Kurallar:
 
 Sonuçlar:
 {sonuclar}"""
+    metin = gemini_sor(prompt)
+    for _ in range(2):
+        fazla = yabanci_sayilar(metin, sonuclar)
+        if not fazla:
+            break
+        metin = gemini_sor(prompt + "\n\nÖnceki denemende sonuçlarda olmayan şu sayıları "
+                           "yazdın: " + ", ".join(fazla) + ". Rakamları aynen kopyala.")
+    return metin
+
+
+def gemini_sor(prompt):
+    """Modelleri sırayla dener, ilk yanıtı döndürür."""
     istemci = genai.Client(api_key=anahtar_al())
     son_hata = None
     for model in MODELLER:
