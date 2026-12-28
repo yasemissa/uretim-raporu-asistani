@@ -1,10 +1,14 @@
+import re
+
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from google import genai
 
 # ---------- AYARLAR ----------
 SUTUNLAR = ["Tarih", "Makine", "Ürün", "Vardiya", "Üretilen", "Fire", "Duruş (dk)"]
 SAYILAR = ["Üretilen", "Fire", "Duruş (dk)"]
+MODELLER = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]   # ilki olmazsa ikincisi denenir
 MAVI, SOLUK, YAZI = "#1F5FA8", "#A9BFD8", "#1B2733"
 
 st.set_page_config(page_title="Üretim Raporu Asistanı", page_icon="🏭", layout="wide")
@@ -53,6 +57,45 @@ def hatalari_bul(df):
     return neden.str.removesuffix("; ")
 
 
+def anahtar_al():
+    """Gemini anahtarını Streamlit Secrets'tan okur. Anahtar koda yazılmaz."""
+    try:
+        return st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False)
+def ozet_yaz(sonuclar):
+    """Hesaplanmış sonuçları Gemini'ye verir, Türkçe özet alır."""
+    prompt = f"""Aşağıdaki üretim sonuçlarını fabrika müdürüne Türkçe 4-5 cümleyle özetle.
+Kurallar:
+- En dikkat çeken sorunu en başta yaz.
+- Yalnızca verilen rakamları aynen kullan, yeni hesap yapma.
+- Neden tahmini yapma, neyin kontrol edilmesi gerektiğini söyle.
+- Düz metin yaz; başlık, madde işareti veya kalın yazı kullanma.
+
+Sonuçlar:
+{sonuclar}"""
+    istemci = genai.Client(api_key=anahtar_al())
+    son_hata = None
+    for model in MODELLER:
+        try:
+            metin = istemci.models.generate_content(model=model, contents=prompt).text
+            if metin:
+                return metin.strip()
+        except Exception as hata:
+            son_hata = hata
+    raise RuntimeError("Gemini yanıt vermedi") from son_hata
+
+
+def yabanci_sayilar(metin, sonuclar):
+    """Özette olup sonuçlarda olmayan sayıları bulur."""
+    def bul(t):
+        return set(re.findall(r"\d+(?:[.,]\d+)*", t))
+    return sorted(bul(metin) - bul(sonuclar))
+
+
 def grafik_duzenle(fig):
     fig.update_layout(height=340, margin=dict(l=15, r=20, t=10, b=40),
                       separators=",.", font=dict(color=YAZI, size=14),
@@ -79,7 +122,7 @@ st.markdown("""
 <div class="ust">
   <div class="baslik">Üretim Raporu Asistanı</div>
   <div class="alt">Üretim tablonu yükle; hatalı satırları bulsun, fire ve duruşları
-  hesaplasın, sonuçları grafiklerle göstersin.</div>
+  hesaplasın, sonuçları grafik ve kısa bir özetle göstersin.</div>
 </div>
 """, unsafe_allow_html=True)
 st.write("")
@@ -97,6 +140,7 @@ yüklendiği anda yapar.
 - Boş, eksi, tekrar eden veya mantıksız kayıtları **nedeniyle** gösterir
 - Hatalı satırları ayırıp **temiz veriyle** hesap yapar
 - En çok fire veren makineyi ve en uzun duruşlu vardiyayı öne çıkarır
+- İstersen sonuçları **yapay zekayla** kısa bir Türkçe özete dönüştürür
 """)
     with sag:
         st.markdown("""
@@ -192,6 +236,44 @@ with ozet:
         fig.update_layout(margin_l=60)
         fig.update_yaxes(tickformat=",.0f", rangemode="tozero")
         st.plotly_chart(fig, theme=None, config={"displayModeBar": False})
+
+        # Yapay zeka özeti: hesabı pandas yapar, Gemini yalnızca anlatır
+        st.subheader("Yapay zeka özeti")
+        sonuclar = "\n".join([
+            f"Dönem: {gunluk.index.min():%d.%m.%Y} - {gunluk.index.max():%d.%m.%Y}",
+            f"Toplam üretim: {sayi(toplam)} adet",
+            f"Genel fire oranı: {yuzde(temiz['Fire'].sum() / toplam)}",
+            "Makineye göre fire oranı: " + ", ".join(f"{m} {yuzde(v)}" for m, v in fire.items()),
+            f"Toplam duruş: {sayi(temiz['Duruş (dk)'].sum() / 60)} saat",
+            "Vardiyaya göre kayıt başına ortalama duruş: "
+            + ", ".join(f"{v} {sayi(d)} dk" for v, d in durus.items()),
+            f"Hesaba katılmayan hatalı satır: {len(hatali)} (toplam {len(df)} satır)",
+        ])
+        st.caption("Gemini'ye tablonun kendisi değil, yalnızca hesaplanan sonuçlar gönderilir.")
+        with st.expander("Gönderilecek sonuçları gör"):
+            st.markdown(sonuclar.replace("\n", "  \n"))
+
+        if not anahtar_al():
+            st.info("Özet için Gemini anahtarı henüz eklenmemiş.")
+        elif st.button("Özet yaz", type="primary"):
+            try:
+                with st.spinner("Özet yazılıyor..."):
+                    st.session_state["ozet"] = (sonuclar, ozet_yaz(sonuclar))
+            except Exception as hata:
+                print("Gemini hatası:", repr(hata.__cause__ or hata))   # Manage app > Logs
+                st.error("Özet şu anda yazılamadı. Biraz sonra tekrar dene.")
+
+        kayit = st.session_state.get("ozet")
+        if kayit and kayit[0] == sonuclar:
+            with st.container(border=True):
+                st.write(kayit[1])
+            fazla = yabanci_sayilar(kayit[1], sonuclar)
+            if fazla:
+                st.warning("Özette, hesaplanan sonuçlarda bulunmayan sayılar var: "
+                           + ", ".join(fazla) + ". Kullanmadan önce kontrol et.")
+            else:
+                st.caption("Özetteki tüm sayılar hesaplanan sonuçlarda bulunuyor. "
+                           "Metni yapay zeka yazdı, paylaşmadan önce oku.")
 
 # ---------- HATALI SATIRLAR ----------
 tarih_ayari = {"Tarih": st.column_config.DateColumn(format="DD.MM.YYYY")}
